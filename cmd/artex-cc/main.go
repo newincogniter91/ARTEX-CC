@@ -98,7 +98,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  serve       Start the MCP tool server")
 	fmt.Fprintln(os.Stderr, "  init        Initialize a new engagement")
-	fmt.Fprintln(os.Stderr, "  health      Check PostgreSQL connectivity")
+	fmt.Fprintln(os.Stderr, "  health      Check SQLite connectivity")
 	fmt.Fprintln(os.Stderr, "  tools       List the MCP tool catalog (--json for machine output)")
 	fmt.Fprintln(os.Stderr, "  identity    Issue, rotate or inspect client identity tokens")
 	fmt.Fprintln(os.Stderr, "  web-info    Show the web UI URL and how to log in")
@@ -115,12 +115,22 @@ func usage() {
 }
 
 func pgDSN(fs *flag.FlagSet) *string {
-	return fs.String("pg", "", "PostgreSQL connection string (or ARTEX_PG env)")
+	dbPath := new(string)
+	fs.StringVar(dbPath, "db", "", "SQLite database file (or ARTEX_DB env)")
+	fs.StringVar(dbPath, "pg", "", "deprecated SQLite database path alias")
+	return dbPath
 }
 
 func resolvePG(val string) string {
+	return resolveDB(val)
+}
+
+func resolveDB(val string) string {
 	if val != "" {
 		return val
+	}
+	if v := os.Getenv("ARTEX_DB"); v != "" {
+		return v
 	}
 	if v := os.Getenv("ARTEX_PG"); v != "" {
 		return v
@@ -574,14 +584,7 @@ func cmdServe(args []string) {
 
 	dsn := resolvePG(*pg)
 	if dsn == "" {
-		fmt.Fprintln(os.Stderr, "error: PostgreSQL connection string is required")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "  Option 1: pass --pg flag")
-		fmt.Fprintln(os.Stderr, "    artex-cc serve --pg 'postgres://user:pass@localhost/ccartex'")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "  Option 2: set ARTEX_PG environment variable")
-		fmt.Fprintln(os.Stderr, "    export ARTEX_PG='postgres://user:pass@localhost/ccartex'")
-		os.Exit(1)
+		dsn = filepath.Join(*dataDir, "artex.db")
 	}
 
 	format, err := logFormat(*logFormatFlag, os.Getenv("ARTEX_LOG_FORMAT"))
@@ -1347,8 +1350,7 @@ func cmdInit(args []string) {
 
 	dsn := resolvePG(*pg)
 	if dsn == "" {
-		slog.Error("--pg or ARTEX_PG is required")
-		os.Exit(1)
+		dsn = filepath.Join(*dataDir, "artex.db")
 	}
 
 	if *dryRun {
@@ -1469,7 +1471,7 @@ func cmdInit(args []string) {
 		fmt.Println()
 	}
 	fmt.Println("Flags:")
-	fmt.Println("  --pg        PostgreSQL connection string (or set ARTEX_PG)")
+	fmt.Println("  --db        SQLite database file (or set ARTEX_DB)")
 	fmt.Println("  --data      directory for traffic captures, evidence, and config")
 	fmt.Println("  --proxy     start the MITM recording proxy on ADDR (e.g. 127.0.0.1:8788)")
 	fmt.Println("  --debug     enable debug-level logging")
@@ -1487,7 +1489,7 @@ func printMCPSnippets(w io.Writer, dsn, dataDir string) {
     "mcpServers": {
       "artex": {
         "command": "artex-cc",
-        "args": ["serve", "--stdio", "--pg", %q]
+        "args": ["serve", "--stdio", "--db", %q]
       }
     }
   }`, shown)
@@ -1501,7 +1503,7 @@ func printMCPSnippets(w io.Writer, dsn, dataDir string) {
         "command": "artex-cc",
         "args": [
           "serve", "--stdio",
-          "--pg", %q,
+          "--db", %q,
           "--data", %q,
           "--proxy", "127.0.0.1:8788"
         ]

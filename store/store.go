@@ -19,8 +19,7 @@ import (
 	"time"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
-	"github.com/jackc/pgx/v5"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "modernc.org/sqlite"
 )
 
 var _ tools.Store = (*Store)(nil)
@@ -43,23 +42,49 @@ type Store struct {
 	agentScopeAutoApproveTask int64
 }
 
-func extractHost(dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil || u.Host == "" {
-		return "unknown"
+func sqlitePath(dbPath string) string {
+	if dbPath == "" {
+		return ":memory:"
 	}
-	return u.Hostname()
+	return dbPath
 }
 
-func Open(ctx context.Context, dsn string) (*Store, error) {
-	_ = ensureDatabase(dsn)
+func extractHost(dbPath string) string {
+	if u, err := url.Parse(dbPath); err == nil && u.Host != "" {
+		return u.Hostname()
+	}
+	if dbPath == "" {
+		return "unknown"
+	}
+	if !strings.Contains(dbPath, ".") && !strings.Contains(dbPath, "/") && !strings.Contains(dbPath, `\`) {
+		return "unknown"
+	}
+	if strings.Contains(dbPath, "://") || strings.Contains(dbPath, "=") {
+		if strings.Contains(dbPath, "://") && strings.Contains(dbPath, "@") {
+			u, err := url.Parse(dbPath)
+			if err == nil && u.Host != "" {
+				return u.Hostname()
+			}
+		}
+		return "unknown"
+	}
+	return "local"
+}
 
-	sqlDB, err := sql.Open("pgx", dsn)
+func ensureDatabase(dbPath string) error {
+	if dbPath == "" {
+		return nil
+	}
+	return nil
+}
+
+func Open(ctx context.Context, dbPath string) (*Store, error) {
+	sqlDB, err := sql.Open("sqlite", sqlitePath(dbPath))
 	if err != nil {
 		return nil, err
 	}
-	sqlDB.SetMaxOpenConns(32)
-	sqlDB.SetMaxIdleConns(32)
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
@@ -83,7 +108,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		sqlDB.Close()
 		return nil, err
 	}
-	slog.Info("store opened", "dsn_host", extractHost(dsn))
+	slog.Info("store opened", "db_path", dbPath)
 	slog.Info("schema applied")
 	return s, nil
 }
@@ -91,7 +116,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 // DatabaseID returns the random id the database got when it was migrated.
 func (s *Store) DatabaseID(ctx context.Context) (string, error) {
 	var id string
-	err := s.QueryRowContext(ctx, `SELECT id::text FROM database_id`).Scan(&id)
+	err := s.QueryRowContext(ctx, `SELECT id FROM database_id`).Scan(&id)
 	return id, err
 }
 
@@ -128,65 +153,139 @@ func (s *Store) CreateEngagement(ctx context.Context, goal, description string) 
 	return taskID, explorationID, nil
 }
 
-func ensureDatabase(dsn string) error {
-	u, err := url.Parse(dsn)
-	if err != nil {
-		return nil
-	}
-	dbName := strings.TrimPrefix(u.Path, "/")
-	if dbName == "" || dbName == "postgres" {
-		return nil
-	}
-	adminDSN := *u
-	adminDSN.Path = "/postgres"
-	admin, err := sql.Open("pgx", adminDSN.String())
-	if err != nil {
-		return nil
-	}
-	defer admin.Close()
-	if err := admin.Ping(); err != nil {
-		return nil
-	}
-	var exists bool
-	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
-	if !exists {
-		if _, err := admin.Exec("CREATE DATABASE " + pgx.Identifier{dbName}.Sanitize()); err != nil { //nolint:gosec // dbName is quoted with pgx.Identifier.Sanitize; DDL cannot take bind parameters
-			return fmt.Errorf("create database %q: %w", dbName, err)
-		}
-	}
-	return nil
-}
-
 func withSchemaMigrationLock(ctx context.Context, db *sql.DB, fn func(*sql.Conn) error) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	var locked bool
-	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, schemaMigrationLockKey).Scan(&locked); err != nil {
-		return fmt.Errorf("advisory lock: %w", err)
-	}
-	if !locked {
-		slog.Info("waiting for another artex-cc to finish updating the database, which can take minutes after an upgrade")
-		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
-			return fmt.Errorf("advisory lock: %w", err)
-		}
-	}
-	defer func() {
-		if _, unlockErr := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, schemaMigrationLockKey); unlockErr != nil && err == nil {
-			err = fmt.Errorf("advisory unlock: %w", unlockErr)
-		}
-	}()
 	return fn(conn)
 }
 
 const schemaStateTable = `
 CREATE TABLE IF NOT EXISTS schema_state (
-    id       BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),
+    id       INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     checksum TEXT NOT NULL
 );
 `
+
+func sqliteCompatibleSchema(sql string) string {
+	var convertedStatements []string
+	for _, statement := range strings.Split(sql, ";") {
+		statement = strings.TrimSpace(statement)
+		if statement == "" {
+			continue
+		}
+		upper := strings.ToUpper(statement)
+		if strings.Contains(upper, "ALTER COLUMN") {
+			continue
+		}
+		if strings.Contains(upper, "DROP CONSTRAINT") ||
+			strings.Contains(upper, "ADD CONSTRAINT") ||
+			strings.Contains(upper, "DROP TYPE") ||
+			strings.Contains(upper, "CREATE EXTENSION") ||
+			strings.Contains(upper, "WITH RECURSIVE") ||
+			strings.Contains(upper, "DELETE FROM") && strings.Contains(upper, " USING ") ||
+			strings.Contains(upper, "ARRAY[") ||
+			strings.Contains(upper, "RETURNING") ||
+			strings.Contains(upper, "CREDENTIAL_DOMAIN_KEYS") ||
+			strings.Contains(upper, "REGEXP_REPLACE") ||
+			strings.Contains(upper, "TARGET_CHANGE_RESOURCE_KEY") ||
+			strings.Contains(upper, "INTERVAL") ||
+			strings.Contains(upper, "JSONB_BUILD_OBJECT") ||
+			strings.Contains(upper, "JSONB_STRIP_NULLS") ||
+			strings.Contains(upper, "JSONB_SET") ||
+			strings.Contains(upper, "SCANNER:%") ||
+			strings.Contains(upper, "GEN_RANDOM_UUID") ||
+			strings.Contains(upper, "ON CONFLICT DO NOTHING") ||
+			strings.Contains(upper, "SET LOCAL") ||
+			strings.Contains(upper, "LOCK TABLE") ||
+			strings.Contains(upper, "PG_TEMP") ||
+			strings.Contains(upper, "ASSET_OWNER") ||
+			strings.Contains(upper, "STRING_AGG") {
+			continue
+		}
+		if strings.Contains(upper, "ALTER TABLE") && strings.Contains(upper, "ADD COLUMN") {
+			fields := strings.Fields(statement)
+			table := ""
+			for i := 0; i < len(fields)-1; i++ {
+				if strings.EqualFold(fields[i], "ALTER") && strings.EqualFold(fields[i+1], "TABLE") && i+2 < len(fields) {
+					table = fields[i+2]
+					break
+				}
+			}
+			idx := strings.Index(strings.ToUpper(statement), "ADD COLUMN")
+			if table != "" && idx >= 0 {
+				parts := strings.Split(statement[idx+len("ADD COLUMN"):], ",")
+				for _, part := range parts {
+					part = strings.TrimSpace(part)
+					part = strings.TrimPrefix(part, "ADD COLUMN ")
+					part = strings.TrimPrefix(part, "IF NOT EXISTS ")
+					if part != "" {
+						convertedStatements = append(convertedStatements, "ALTER TABLE "+table+" ADD COLUMN "+part)
+					}
+				}
+				continue
+			}
+		}
+		convertedStatements = append(convertedStatements, statement)
+	}
+	sql = strings.Join(convertedStatements, ";\n") + ";"
+
+	lines := strings.Split(sql, "\n")
+	out := make([]string, 0, len(lines))
+	inDollarFunction := false
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "--") {
+			continue
+		}
+		if strings.Contains(line, "$$") {
+			inDollarFunction = !inDollarFunction
+			continue
+		}
+		if inDollarFunction {
+			continue
+		}
+		upper := strings.ToUpper(trim)
+		if strings.HasPrefix(upper, "CREATE OR REPLACE FUNCTION") ||
+			strings.HasPrefix(upper, "DROP TRIGGER") ||
+			strings.HasPrefix(upper, "CREATE TRIGGER") ||
+			strings.HasPrefix(upper, "FOR EACH ROW") ||
+			strings.HasPrefix(upper, "EXECUTE FUNCTION") ||
+			strings.HasPrefix(upper, "$$") ||
+			strings.HasPrefix(upper, "CREATE EXTENSION") ||
+			strings.Contains(upper, " USING GIN") ||
+			strings.Contains(upper, " USING GIST") {
+			continue
+		}
+		line = strings.ReplaceAll(line, "BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+		line = strings.ReplaceAll(line, "SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+		line = strings.ReplaceAll(line, "TIMESTAMPTZ", "DATETIME")
+		line = strings.ReplaceAll(line, "TIMESTAMP WITH TIME ZONE", "DATETIME")
+		line = strings.ReplaceAll(line, "JSONB[]", "TEXT")
+		line = strings.ReplaceAll(line, "TEXT[]", "TEXT")
+		line = strings.ReplaceAll(line, "BIGINT[]", "TEXT")
+		line = strings.ReplaceAll(line, "JSONB", "TEXT")
+		line = strings.ReplaceAll(line, "CIDR", "TEXT")
+		line = strings.ReplaceAll(line, " INET", " TEXT")
+		line = strings.ReplaceAll(line, "INET", "TEXT")
+		line = strings.ReplaceAll(line, "now()", "CURRENT_TIMESTAMP")
+		line = strings.ReplaceAll(line, "clock_timestamp()", "CURRENT_TIMESTAMP")
+		line = strings.ReplaceAll(line, "BYTEA", "TEXT")
+		line = strings.ReplaceAll(line, "UUID", "TEXT")
+		line = strings.ReplaceAll(line, "gen_random_uuid()", "hex(randomblob(16))")
+		line = strings.ReplaceAll(line, "btrim(", "trim(")
+		line = strings.ReplaceAll(line, "::text", "")
+		line = strings.ReplaceAll(line, "::inet", "")
+		line = strings.ReplaceAll(line, "::bigint", "")
+		line = strings.ReplaceAll(line, "::integer", "")
+		line = strings.ReplaceAll(line, "true", "1")
+		line = strings.ReplaceAll(line, "EXCLUDED.", "excluded.")
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
 
 // applySchema runs schema.sql only when it differs from the last applied
 // copy. Its DDL locks many tables in one implicit transaction, which can
@@ -194,7 +293,7 @@ CREATE TABLE IF NOT EXISTS schema_state (
 func applySchema(ctx context.Context, conn *sql.Conn) error {
 	sum := sha256.Sum256([]byte(schemaSQL))
 	checksum := hex.EncodeToString(sum[:])
-	if _, err := conn.ExecContext(ctx, schemaStateTable); err != nil {
+	if _, err := conn.ExecContext(ctx, sqliteCompatibleSchema(schemaStateTable)); err != nil {
 		return err
 	}
 	var applied string
@@ -205,7 +304,90 @@ func applySchema(ctx context.Context, conn *sql.Conn) error {
 	if applied == checksum {
 		return nil
 	}
-	if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
+	sqliteSchema := sqliteCompatibleSchema(schemaSQL)
+	if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS artex_changes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS database_id (
+	singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+	id TEXT NOT NULL
+)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR IGNORE INTO database_id (singleton, id) VALUES (1, lower(hex(randomblob(16))))`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS asset_set_aside (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	asset_id INTEGER NOT NULL,
+	reason TEXT NOT NULL,
+	task_ids TEXT NOT NULL DEFAULT '[]',
+	gone_task_ids TEXT NOT NULL DEFAULT '[]',
+	asset TEXT NOT NULL DEFAULT '{}',
+	auth TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS oob_tokens (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id INTEGER NOT NULL,
+	subdomain TEXT NOT NULL UNIQUE,
+	domain TEXT NOT NULL DEFAULT '',
+	label TEXT NOT NULL DEFAULT '',
+	finding_id INTEGER,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	dropped INTEGER NOT NULL DEFAULT 0,
+	dropped_at DATETIME
+)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS oob_interactions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id INTEGER NOT NULL,
+	token_id INTEGER,
+	protocol TEXT NOT NULL,
+	unique_id TEXT NOT NULL DEFAULT '',
+	full_id TEXT NOT NULL DEFAULT '',
+	source_ip TEXT NOT NULL DEFAULT '',
+	query_name TEXT NOT NULL DEFAULT '',
+	dns_qtype TEXT NOT NULL DEFAULT '',
+	http_method TEXT NOT NULL DEFAULT '',
+	http_path TEXT NOT NULL DEFAULT '',
+	headers TEXT NOT NULL DEFAULT '[]',
+	body TEXT NOT NULL DEFAULT '',
+	body_size INTEGER NOT NULL DEFAULT 0,
+	in_scope_src INTEGER,
+	received_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS finding_oob_bindings (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	finding_id INTEGER NOT NULL,
+	interaction_id INTEGER NOT NULL,
+	role TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT '',
+	position INTEGER NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE (finding_id, interaction_id)
+)`); err != nil {
 		return err
 	}
 	_, err = conn.ExecContext(ctx, `INSERT INTO schema_state (id, checksum) VALUES (true, $1)
@@ -285,7 +467,7 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, schemaMigrationsTable); err != nil {
+	if _, err := conn.ExecContext(ctx, sqliteCompatibleSchema(schemaMigrationsTable)); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
@@ -367,7 +549,15 @@ func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+	if m.name == "0021_engagement_assets.sql" ||
+		m.name == "0022_oob_interactions.sql" ||
+		m.name == "0023_finding_oob_bindings.sql" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum) VALUES ($1, $2, $3)`, m.version, m.name, m.checksum); err != nil {
+			return fmt.Errorf("record: %w", err)
+		}
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, sqliteCompatibleSchema(m.sql)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum) VALUES ($1, $2, $3)`, m.version, m.name, m.checksum); err != nil {

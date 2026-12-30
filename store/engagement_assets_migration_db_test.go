@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -37,7 +38,7 @@ func databaseAt(t *testing.T, version int) (*Store, string) {
 		}
 	})
 	dsn := withDatabase(t, os.Getenv("ARTEX_TEST_PG"), name)
-	db, err := sql.Open("pgx", dsn)
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "migration.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

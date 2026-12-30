@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -51,26 +50,26 @@ func cmdHealth(args []string) {
 	}
 }
 
-func runHealthChecks(pgFlag, dataDir string, timeout time.Duration) healthResult {
+func runHealthChecks(dbFlag, dataDir string, timeout time.Duration) healthResult {
 	result := healthResult{
 		Status: "ok",
 		Checks: make(map[string]hcEntry),
 	}
 
-	dsn := resolvePG(pgFlag)
-	if dsn == "" {
+	dbPath := resolveDB(dbFlag)
+	if dbPath == "" {
 		result.Status = "fail"
-		result.Checks["pg"] = hcEntry{Status: "fail", Error: "not configured (set --pg or ARTEX_PG)"}
+		result.Checks["sqlite"] = hcEntry{Status: "fail", Error: "not configured (set --db or ARTEX_DB)"}
 		return result
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	db, err := sql.Open("pgx", dsn)
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		result.Status = "fail"
-		result.Checks["pg"] = hcEntry{Status: "fail", Error: err.Error()}
+		result.Checks["sqlite"] = hcEntry{Status: "fail", Error: err.Error()}
 		return result
 	}
 	defer db.Close()
@@ -78,15 +77,15 @@ func runHealthChecks(pgFlag, dataDir string, timeout time.Duration) healthResult
 	start := time.Now()
 	if err := db.PingContext(ctx); err != nil {
 		result.Status = "fail"
-		result.Checks["pg"] = hcEntry{Status: "fail", Error: err.Error()}
+		result.Checks["sqlite"] = hcEntry{Status: "fail", Error: err.Error()}
 		return result
 	}
 	latency := time.Since(start).Milliseconds()
-	result.Checks["pg"] = hcEntry{Status: "ok", LatencyMS: latency}
+	result.Checks["sqlite"] = hcEntry{Status: "ok", LatencyMS: latency}
 
 	var hasSchema bool
 	err = db.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'tasks')`).Scan(&hasSchema)
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks')`).Scan(&hasSchema)
 	if err != nil {
 		result.Status = "fail"
 		result.Checks["schema"] = hcEntry{Status: "fail", Error: err.Error()}
@@ -164,17 +163,17 @@ func writeHealthJSON(w io.Writer, r healthResult) {
 }
 
 func writeHealthText(w io.Writer, r healthResult) {
-	if e, ok := r.Checks["pg"]; ok {
+	if e, ok := r.Checks["sqlite"]; ok {
 		if e.Status == "fail" {
-			if e.Error == "not configured (set --pg or ARTEX_PG)" {
-				fmt.Fprintln(w, "PostgreSQL: NOT CONFIGURED")
-				fmt.Fprintln(w, "  Set --pg or ARTEX_PG")
+			if e.Error == "not configured (set --db or ARTEX_DB)" {
+				fmt.Fprintln(w, "SQLite: NOT CONFIGURED")
+				fmt.Fprintln(w, "  Set --db or ARTEX_DB")
 			} else {
-				fmt.Fprintf(w, "PostgreSQL: FAILED (%s)\n", e.Error)
+				fmt.Fprintf(w, "SQLite: FAILED (%s)\n", e.Error)
 			}
 			return
 		}
-		fmt.Fprintln(w, "PostgreSQL: connected")
+		fmt.Fprintln(w, "SQLite: connected")
 	}
 
 	if e, ok := r.Checks["schema"]; ok {

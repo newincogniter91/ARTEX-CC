@@ -15,7 +15,8 @@ const engagementFile = ".artex.json"
 
 type Config struct {
 	Listen    string `json:"listen" toml:"listen"`
-	PGDSN     string `json:"pg_dsn" toml:"pg_dsn"`
+	DBPath    string `json:"db_path" toml:"db_path"`
+	PGDSN     string `json:"pg_dsn,omitempty" toml:"pg_dsn,omitempty"`
 	ProxyAddr string `json:"proxy_addr,omitempty" toml:"proxy_addr"`
 	DataDir   string `json:"data_dir" toml:"data_dir"`
 	SkillDir  string `json:"skill_dir,omitempty" toml:"skill_dir"`

@@ -7,11 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	_ "modernc.org/sqlite"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // ErrSchemaMismatch is returned by OpenExisting when the database was not
@@ -27,15 +24,11 @@ const ExistingConnectTimeout = 3 * time.Second
 // database, takes the migration lock or migrates, and it uses ctx
 // throughout. It returns ErrSchemaMismatch unless the base schema and the
 // latest migration match this binary's.
-func OpenExisting(ctx context.Context, dsn string) (*Store, error) {
-	cfg, err := pgx.ParseConfig(dsn)
+func OpenExisting(ctx context.Context, dbPath string) (*Store, error) {
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.ConnectTimeout == 0 {
-		cfg.ConnectTimeout = ExistingConnectTimeout
-	}
-	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(2)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
@@ -62,10 +55,6 @@ func checkSchema(ctx context.Context, db *sql.DB) error {
 	var version int
 	err = db.QueryRowContext(ctx, `SELECT (SELECT checksum FROM schema_state LIMIT 1),
 		(SELECT COALESCE(MAX(version), 0) FROM schema_migrations)`).Scan(&checksum, &version)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
-		return ErrSchemaMismatch
-	}
 	if err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}

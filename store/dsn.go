@@ -3,13 +3,12 @@ package store
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const redactedPassword = "***"
@@ -41,30 +40,96 @@ func RedactDSN(dsn string) string {
 // DSNDatabase names the database a PostgreSQL connection string connects to,
 // without the user or password.
 func DSNDatabase(dsn string) string {
-	cfg, err := pgconn.ParseConfig(dsn)
-	if err != nil {
-		return "unknown"
+	if dsn == "" {
+		return "default SQLite database"
 	}
-	return fmt.Sprintf("%s on %s", cfg.Database, net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))))
+	if strings.Contains(dsn, "://") {
+		if u, err := url.Parse(dsn); err != nil {
+			return "unknown"
+		} else if u.Host != "" {
+			dbName := strings.TrimPrefix(u.Path, "/")
+			if dbName == "" {
+				dbName = "unknown"
+			}
+			port := u.Port()
+			if port != "" {
+				if _, err := strconv.Atoi(port); err != nil {
+					return "unknown"
+				}
+			} else if strings.Contains(u.Host, ":") {
+				return "unknown"
+			} else {
+				port = "5432"
+			}
+			return fmt.Sprintf("%s on %s", dbName, net.JoinHostPort(u.Hostname(), port))
+		}
+	}
+	if strings.Contains(dsn, "dbname=") {
+		fields := strings.Fields(dsn)
+		var dbName, host, port string
+		for _, field := range fields {
+			if k, v, ok := strings.Cut(field, "="); ok {
+				switch k {
+				case "dbname":
+					dbName = v
+				case "host":
+					host = v
+				case "port":
+					port = v
+				}
+			}
+		}
+		if dbName != "" {
+			if port == "" {
+				port = "5432"
+			}
+			return fmt.Sprintf("%s on %s", dbName, net.JoinHostPort(host, port))
+		}
+	}
+	return dsn
 }
 
 // DSNEndpoints lists the host:port of every server a PostgreSQL connection
 // string names, fallbacks included, leaving out Unix sockets.
 func DSNEndpoints(dsn string) ([]string, error) {
-	cfg, err := pgconn.ParseConfig(dsn)
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	add := func(host string, port uint16) {
-		ep := net.JoinHostPort(host, strconv.Itoa(int(port)))
-		if host != "" && !strings.HasPrefix(host, "/") && !slices.Contains(out, ep) {
-			out = append(out, ep)
+	if u, err := url.Parse(dsn); err == nil && u.Host != "" {
+		var out []string
+		for _, hostPort := range strings.Split(u.Host, ",") {
+			host, port, err := net.SplitHostPort(hostPort)
+			if err != nil {
+				host = hostPort
+				port = u.Port()
+			}
+			if port == "" {
+				port = "5432"
+			}
+			out = append(out, net.JoinHostPort(host, port))
 		}
+		return out, nil
 	}
-	add(cfg.Host, cfg.Port)
-	for _, f := range cfg.Fallbacks {
-		add(f.Host, f.Port)
+	if strings.Contains(dsn, "host=") {
+		fields := strings.Fields(dsn)
+		var host, port string
+		for _, field := range fields {
+			if k, v, ok := strings.Cut(field, "="); ok {
+				if k == "host" {
+					host = v
+				}
+				if k == "port" {
+					port = v
+				}
+			}
+		}
+		if host == "" {
+			return nil, nil
+		}
+		if strings.HasPrefix(host, "/") {
+			return nil, nil
+		}
+		if port == "" {
+			port = "5432"
+		}
+		return []string{net.JoinHostPort(host, port)}, nil
 	}
-	return out, nil
+	return nil, nil
 }
