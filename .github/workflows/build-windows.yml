@@ -1,0 +1,45 @@
+name: Build Windows SQLite EXE
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+
+      - name: Compile standalone EXE
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o dist/artex-cc.exe ./cmd/artex-cc
+
+      - name: Verify package compilation
+        run: go test ./... -run '^$'
+
+      - name: Smoke test SQLite initialization
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\artex-smoke" | Out-Null
+          .\dist\artex-cc.exe init --db "$env:RUNNER_TEMP\artex-smoke\artex.db" --goal "Workflow SQLite smoke" --data "$env:RUNNER_TEMP\artex-smoke"
+          .\dist\artex-cc.exe health --db "$env:RUNNER_TEMP\artex-smoke\artex.db" --format json
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: artex-cc-windows-x64-sqlite
+          path: dist/artex-cc.exe
+          if-no-files-found: error
