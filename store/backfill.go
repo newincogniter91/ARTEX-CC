@@ -4,17 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const backfillsTable = `
 CREATE TABLE IF NOT EXISTS store_backfills (
     name       TEXT PRIMARY KEY,
-    applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 `
 
@@ -74,6 +76,9 @@ func (f staleFingerprint) redo() (fingerprint string, ok bool) {
 
 func backfillFindingFingerprints(ctx context.Context, tx *sql.Tx) error {
 	// Not a change to the finding, so list_changes must not show one.
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE findings DISABLE TRIGGER trg_findings_upd`); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT f.id, COALESCE(f.task_id, 0), f.vulnclass, f.fingerprint, r.asset_ids, f.asset_ids, f.method, f.path, f.parameter, f.operation
 		FROM finding_fingerprint_redo r JOIN findings f ON f.id = r.finding_id
@@ -171,6 +176,19 @@ func firstIDs(ids []int64) string {
 // none should fail over stored data it cannot use, which would keep every later
 // start from running.
 func (s *Store) RunBackfills(ctx context.Context) error {
+	for _, step := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"credential domains", s.BackfillCredentialDomains},
+		{"asset URLs", s.BackfillAssetURLs},
+		{"finding fingerprints", s.BackfillFindingFingerprints},
+		{"asset logins", s.BackfillAssetAuth},
+	} {
+		if err := step.run(ctx); err != nil {
+			return fmt.Errorf("%s: %w", step.name, err)
+		}
+	}
 	return nil
 }
 
@@ -264,9 +282,9 @@ func updateAssetURL(ctx context.Context, tx *sql.Tx, id int64, u string) (bool, 
 		return false, err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE assets SET url = $2 WHERE id = $1`, id, u)
+	var pgErr *pgconn.PgError
 	// Another asset has it, or it is too long for the index.
-	if err != nil && (strings.Contains(err.Error(), "UNIQUE constraint") ||
-		strings.Contains(err.Error(), "constraint failed")) {
+	if errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "54000") {
 		_, err = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT asset_url`)
 		return false, err
 	}

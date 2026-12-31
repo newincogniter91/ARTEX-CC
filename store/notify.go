@@ -3,15 +3,15 @@ package store
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	_ "modernc.org/sqlite"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // ChangeChannel is the NOTIFY channel that carries tool-driven changes
@@ -100,20 +100,18 @@ func (s *Store) PublishChange(ctx context.Context, c Change) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.ExecContext(ctx,
-		`INSERT INTO artex_changes (channel, payload) VALUES (?, ?)`,
-		ChangeChannel, payload)
+	_, err = s.ExecContext(ctx, "SELECT pg_notify($1, $2)", ChangeChannel, payload)
 	return err
 }
 
 // ListenChanges holds a dedicated connection listening on ChangeChannel and
 // calls handle for each change from another process on the exploration that
 // active returns. It reconnects with backoff until ctx is done.
-func ListenChanges(ctx context.Context, dbPath, origin string, active func() int64, handle func(Change)) {
+func ListenChanges(ctx context.Context, dsn, origin string, active func() int64, handle func(Change)) {
 	const maxBackoff = 30 * time.Second
 	backoff := time.Second
 	for {
-		connected, err := listenChanges(ctx, dbPath, origin, active, handle)
+		connected, err := listenChanges(ctx, dsn, origin, active, handle)
 		if ctx.Err() != nil {
 			return
 		}
@@ -130,52 +128,28 @@ func ListenChanges(ctx context.Context, dbPath, origin string, active func() int
 	}
 }
 
-func listenChanges(ctx context.Context, dbPath, origin string, active func() int64, handle func(Change)) (bool, error) {
-	db, err := sql.Open("sqlite", dbPath)
+func listenChanges(ctx context.Context, dsn, origin string, active func() int64, handle func(Change)) (bool, error) {
+	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return false, err
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "LISTEN "+ChangeChannel); err != nil {
+		return false, err
+	}
 	slog.Debug("change listener connected", "channel", ChangeChannel)
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		select {
-		case <-ctx.Done():
-			return true, ctx.Err()
-		case <-ticker.C:
-		}
-		rows, err := db.QueryContext(ctx,
-			`SELECT id, payload FROM artex_changes WHERE channel = ? ORDER BY id`,
-			ChangeChannel)
+		n, err := conn.WaitForNotification(ctx)
 		if err != nil {
 			return true, err
 		}
-		var payloads []struct {
-			id      int64
-			payload string
+		c, err := DecodeChange(n.Payload)
+		if err != nil {
+			slog.Debug("ignoring malformed change notification", "err", err)
+			continue
 		}
-		for rows.Next() {
-			var row struct {
-				id      int64
-				payload string
-			}
-			if err := rows.Scan(&row.id, &row.payload); err == nil {
-				payloads = append(payloads, row)
-			}
-		}
-		rows.Close()
-		for _, row := range payloads {
-			c, err := DecodeChange(row.payload)
-			if err != nil {
-				slog.Debug("ignoring malformed change notification", "err", err)
-				continue
-			}
-			if c.Relevant(origin, active()) {
-				handle(c)
-			}
-			_, _ = db.ExecContext(ctx, `DELETE FROM artex_changes WHERE id = ?`, row.id)
+		if c.Relevant(origin, active()) {
+			handle(c)
 		}
 	}
 }

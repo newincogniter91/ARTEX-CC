@@ -87,15 +87,26 @@ ARTEX + Claude Opus 5.5 against [Forest](https://app.hackthebox.com/machines/For
 ## Install
 
 ```sh
-go install ./cmd/artex-cc
+brew install --cask sresarehumantoo/tap/artex-cc
 ```
 
-This fork stores all engagement state in a local SQLite file. Docker and PostgreSQL are not required.
+Or run everything, web UI included, with Docker from a checkout:
+
+```sh
+docker compose up
+```
+
+The `artex` container prints the URL to open (`http://localhost:9400`) and a one-time setup token for the first login. If the containers were already running, print it again with `docker compose exec artex artex-cc web-info --data /app/data`.
+
+Pre-built binaries, `go install` and more Docker options are covered in [Getting started](https://artex-cc.com/docs/getting-started/).
 
 ## Quick start
 
+With PostgreSQL running:
+
 ```sh
-artex-cc init --db artex.db --goal "Pentest example.com"
+createdb ccartex
+artex-cc init --pg "postgres://localhost/ccartex" --goal "Pentest example.com"
 ```
 
 Add the server to Claude Code (`~/.claude.json` or a project `.mcp.json`):
@@ -105,13 +116,13 @@ Add the server to Claude Code (`~/.claude.json` or a project `.mcp.json`):
   "mcpServers": {
     "artex": {
       "command": "artex-cc",
-      "args": ["serve", "--stdio", "--db", "artex.db", "--proxy", "127.0.0.1:8788"]
+      "args": ["serve", "--stdio", "--pg", "postgres://localhost/ccartex", "--proxy", "127.0.0.1:8788"]
     }
   }
 }
 ```
 
-Start Claude Code and ask it to "pentest example.com, starting with reconnaissance".
+Start Claude Code and ask it to "pentest example.com, starting with reconnaissance". For Docker, other MCP clients and proxy CA trust, see [Getting started](https://artex-cc.com/docs/getting-started/).
 
 ## Documentation
 
@@ -139,7 +150,7 @@ Full documentation lives at **[artex-cc.com](https://artex-cc.com)**:
 
 ARTEX-CC is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
 
-Parts of it, including the traffic proxy, egress governor, report generation and database schema, are derived from [ARTEX](https://github.com/BaaRai/ARTEX) by Autumn-27, BaaRai and the ARTEX contributors, which is also AGPL-3.0. [NOTICE](NOTICE) lists the derived files and third-party notices.
+Parts of it, including the traffic proxy, egress governor, report generation and database schema, are derived from [ARTEX](https://github.com/BaaRai/ARTEX) by Autumn-27, BaaRai and the ARTEX contributors, which is also AGPL-3.0. [NOTICE](NOTICE) lists the derived files, and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) the licenses of the Go modules, npm packages and fonts in the binaries.
 
 If you run a modified version as a network service, AGPL section 13 requires you to offer its users the corresponding source. The web UI links to the source for this reason.
 

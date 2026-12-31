@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/audit"
 	"github.com/SREsAreHumanToo/ARTEX-CC/config"
@@ -357,11 +356,20 @@ func TestServeOOB(t *testing.T) {
 	check(second, 1)
 
 	// The database refuses a callback for a while; serve holds it.
-	db, err := sql.Open("sqlite", dsn)
+	db, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close(context.Background()) })
+	refuse := fmt.Sprintf("oob_test_refuse_%d", first)
+	if _, err := db.Exec(ctx, fmt.Sprintf("ALTER TABLE oob_interactions ADD CONSTRAINT %s CHECK (task_id <> %d) NOT VALID", refuse, first)); err != nil {
+		t.Fatal(err)
+	}
+	accept := func(ctx context.Context) error {
+		_, err := db.Exec(ctx, "ALTER TABLE oob_interactions DROP CONSTRAINT IF EXISTS "+refuse)
+		return err
+	}
+	t.Cleanup(func() { _ = accept(context.Background()) })
 	srv.Hit(t, hosts[first], oobtest.Interaction{Protocol: "dns", RemoteAddress: "203.0.113.9"})
 	if got := call("oob_interactions", `{}`); strings.Contains(got, "warnings") {
 		t.Errorf("the second engagement's oob_interactions = %s; the callback held is not its own", got)
@@ -371,6 +379,9 @@ func TestServeOOB(t *testing.T) {
 		t.Errorf("oob_interactions = %s, want a warning about the held callback", got)
 	}
 	check(first, 1)
+	if err := accept(ctx); err != nil {
+		t.Fatal(err)
+	}
 	_ = stdin.Close()
 	if err := cmd.Wait(); err != nil {
 		t.Errorf("serve: %v", err)

@@ -7,14 +7,13 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
 )
 
 func recordResource(t *testing.T, s *Store, expID int64, target, resource, fp string) *tools.TargetChangeRecord {
@@ -107,12 +106,20 @@ func migrationDB(t *testing.T) (*Store, func(before string)) {
 	if err := ensureDatabase(u.String()); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "migration.db"))
+	db, err := sql.Open("pgx", u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		db.Close()
+		admin := *u
+		admin.Path = "/postgres"
+		adb, err := sql.Open("pgx", admin.String())
+		if err != nil {
+			return
+		}
+		defer adb.Close()
+		_, _ = adb.Exec("DROP DATABASE IF EXISTS " + pgx.Identifier{dbName}.Sanitize() + " WITH (FORCE)")
 	})
 
 	migrate := func(before string) {

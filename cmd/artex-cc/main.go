@@ -34,6 +34,7 @@ import (
 	"github.com/SREsAreHumanToo/ARTEX-CC/enrich"
 	"github.com/SREsAreHumanToo/ARTEX-CC/evidence"
 	"github.com/SREsAreHumanToo/ARTEX-CC/identity"
+	"github.com/SREsAreHumanToo/ARTEX-CC/internal/localpg"
 	"github.com/SREsAreHumanToo/ARTEX-CC/mcpserver"
 	"github.com/SREsAreHumanToo/ARTEX-CC/plugin"
 	"github.com/SREsAreHumanToo/ARTEX-CC/store"
@@ -57,6 +58,8 @@ func main() {
 		cmdServe(os.Args[2:])
 	case "init":
 		cmdInit(os.Args[2:])
+	case "db":
+		cmdDB(os.Args[2:])
 	case "health":
 		cmdHealth(os.Args[2:])
 	case "tools":
@@ -98,7 +101,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  serve       Start the MCP tool server")
 	fmt.Fprintln(os.Stderr, "  init        Initialize a new engagement")
-	fmt.Fprintln(os.Stderr, "  health      Check SQLite connectivity")
+	fmt.Fprintln(os.Stderr, "  health      Check PostgreSQL connectivity")
 	fmt.Fprintln(os.Stderr, "  tools       List the MCP tool catalog (--json for machine output)")
 	fmt.Fprintln(os.Stderr, "  identity    Issue, rotate or inspect client identity tokens")
 	fmt.Fprintln(os.Stderr, "  web-info    Show the web UI URL and how to log in")
@@ -115,27 +118,17 @@ func usage() {
 }
 
 func pgDSN(fs *flag.FlagSet) *string {
-	dbPath := new(string)
-	fs.StringVar(dbPath, "db", "", "SQLite database file (or ARTEX_DB env)")
-	fs.StringVar(dbPath, "pg", "", "deprecated SQLite database path alias")
-	return dbPath
+	return fs.String("pg", "", "PostgreSQL connection string (or ARTEX_PG env; default: a local server artex-cc runs itself)")
 }
 
 func resolvePG(val string) string {
-	return resolveDB(val)
-}
-
-func resolveDB(val string) string {
 	if val != "" {
 		return val
-	}
-	if v := os.Getenv("ARTEX_DB"); v != "" {
-		return v
 	}
 	if v := os.Getenv("ARTEX_PG"); v != "" {
 		return v
 	}
-	return ""
+	return managedPG()
 }
 
 func envEnabled(name string) bool {
@@ -584,7 +577,14 @@ func cmdServe(args []string) {
 
 	dsn := resolvePG(*pg)
 	if dsn == "" {
-		dsn = filepath.Join(*dataDir, "artex.db")
+		fmt.Fprintln(os.Stderr, "error: PostgreSQL connection string is required")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "  Option 1: pass --pg flag")
+		fmt.Fprintln(os.Stderr, "    artex-cc serve --pg 'postgres://user:pass@localhost/ccartex'")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "  Option 2: set ARTEX_PG environment variable")
+		fmt.Fprintln(os.Stderr, "    export ARTEX_PG='postgres://user:pass@localhost/ccartex'")
+		os.Exit(1)
 	}
 
 	format, err := logFormat(*logFormatFlag, os.Getenv("ARTEX_LOG_FORMAT"))
@@ -1350,7 +1350,8 @@ func cmdInit(args []string) {
 
 	dsn := resolvePG(*pg)
 	if dsn == "" {
-		dsn = filepath.Join(*dataDir, "artex.db")
+		slog.Error("--pg or ARTEX_PG is required")
+		os.Exit(1)
 	}
 
 	if *dryRun {
@@ -1471,7 +1472,7 @@ func cmdInit(args []string) {
 		fmt.Println()
 	}
 	fmt.Println("Flags:")
-	fmt.Println("  --db        SQLite database file (or set ARTEX_DB)")
+	fmt.Println("  --pg        PostgreSQL connection string (or set ARTEX_PG)")
 	fmt.Println("  --data      directory for traffic captures, evidence, and config")
 	fmt.Println("  --proxy     start the MITM recording proxy on ADDR (e.g. 127.0.0.1:8788)")
 	fmt.Println("  --debug     enable debug-level logging")
@@ -1480,6 +1481,20 @@ func cmdInit(args []string) {
 // printMCPSnippets never writes the DSN password: init output often lands in
 // logs (docker logs, CI), so a password must be filled in by the reader.
 func printMCPSnippets(w io.Writer, dsn, dataDir string) {
+	if localpg.IsManaged(dsn) {
+		fmt.Fprintln(w, "Add to your Claude Code MCP config (~/.claude.json or project .mcp.json):")
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, `  {
+    "mcpServers": {
+      "artex": {
+        "command": "artex-cc",
+        "args": ["serve", "--stdio", "--data", %q]
+      }
+    }
+  }`, dataDir)
+		fmt.Fprintln(w)
+		return
+	}
 	shown := store.RedactDSN(dsn)
 	fmt.Fprintln(w, "Add to your Claude Code MCP config (~/.claude.json or project .mcp.json):")
 	fmt.Fprintln(w)
@@ -1489,7 +1504,7 @@ func printMCPSnippets(w io.Writer, dsn, dataDir string) {
     "mcpServers": {
       "artex": {
         "command": "artex-cc",
-        "args": ["serve", "--stdio", "--db", %q]
+        "args": ["serve", "--stdio", "--pg", %q]
       }
     }
   }`, shown)
@@ -1503,7 +1518,7 @@ func printMCPSnippets(w io.Writer, dsn, dataDir string) {
         "command": "artex-cc",
         "args": [
           "serve", "--stdio",
-          "--db", %q,
+          "--pg", %q,
           "--data", %q,
           "--proxy", "127.0.0.1:8788"
         ]

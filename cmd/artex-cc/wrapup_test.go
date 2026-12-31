@@ -2,13 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/SREsAreHumanToo/ARTEX-CC/config"
+	"github.com/SREsAreHumanToo/ARTEX-CC/store"
 	"github.com/SREsAreHumanToo/ARTEX-CC/tools"
 )
 
@@ -151,5 +156,123 @@ func TestWrapupSignalOffAndErrors(t *testing.T) {
 }
 
 func TestWrapupSignalWritesAndPublishes(t *testing.T) {
-	t.Skip("PostgreSQL integration test removed")
+	dsn := os.Getenv("ARTEX_TEST_PG")
+	if dsn == "" {
+		t.Skip("ARTEX_TEST_PG not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	taskID, expID, err := s.CreateEngagement(ctx, "wrapup-cli goal", "wrapup-cli description")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := config.SaveEngagement(dir, config.EngagementConfig{TaskID: taskID, ExplorationID: expID}); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(ctx, "LISTEN "+store.ChangeChannel); err != nil {
+		t.Fatal(err)
+	}
+
+	env := func(k string) string {
+		if k == "ARTEX_PG" {
+			return dsn
+		}
+		return ""
+	}
+	resets := time.Now().Add(2 * time.Hour).Unix()
+	var stderr bytes.Buffer
+	code := runWrapup([]string{"signal", "--data", dir, "--window", "five_hour", "--used-percentage", "93",
+		"--resets-at", strconv.FormatInt(resets, 10), "--source", "statusline"}, env, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("signal: code %d, stderr %q", code, stderr.String())
+	}
+
+	w, err := tools.CurrentWrapup(ctx, s, expID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Level != tools.WrapupSoft || w.Window != tools.WindowFiveHour || w.Source != "statusline" {
+		t.Fatalf("state after signal: %+v", w)
+	}
+	if w.Utilization == nil || *w.Utilization < 0.929 || *w.Utilization > 0.931 {
+		t.Errorf("utilization %v, want 0.93", w.Utilization)
+	}
+	if w.ResetsAt == nil || w.ResetsAt.Unix() != resets || w.ExpiresAt == nil || w.ExpiresAt.Unix() != resets {
+		t.Errorf("resets_at %v expires_at %v, want both %d", w.ResetsAt, w.ExpiresAt, resets)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitCancel()
+	// Other packages' tests publish on the same channel when they share the database.
+	var c store.Change
+	for c.Tool != "wrapup_signal" || c.ExplorationID != expID {
+		n, err := conn.WaitForNotification(waitCtx)
+		if err != nil {
+			t.Fatalf("no change notification: %v", err)
+		}
+		if c, err = store.DecodeChange(n.Payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.TaskID != taskID || c.Origin == "" {
+		t.Errorf("published change %+v", c)
+	}
+
+	stderr.Reset()
+	if code := runWrapup([]string{"signal", "--data", dir, "--window", "five_hour", "--utilization", "0.2"}, env, &stderr); code != 0 {
+		t.Fatalf("clear: code %d, %s", code, stderr.String())
+	}
+	if w, err := tools.CurrentWrapup(ctx, s, expID); err != nil || w.Active() {
+		t.Fatalf("state after a low reading: %+v, %v", w, err)
+	}
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	typo, empty := "artex_typo_"+suffix, "artex_empty_"+suffix
+	if _, err := s.ExecContext(ctx, `CREATE DATABASE `+empty); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.ExecContext(context.Background(), `DROP DATABASE IF EXISTS `+empty+` WITH (FORCE)`) })
+	for _, c := range []struct{ db, want string }{
+		{typo, "failed to open store"},
+		{empty, "database schema is behind or ahead of this binary"},
+	} {
+		other := *u
+		other.Path = "/" + c.db
+		stderr.Reset()
+		code := runWrapup([]string{"signal", "--data", dir, "--pg", other.String(), "--window", "five_hour", "--level", "soft"}, env, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), c.want) {
+			t.Errorf("database %s: code %d, %q; want 1 and %q", c.db, code, stderr.String(), c.want)
+		}
+	}
+	var created bool
+	if err := s.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, typo).Scan(&created); err != nil || created {
+		t.Errorf("typo'd database created: %v, %v", created, err)
+	}
+	var tables int
+	emptyDSN := *u
+	emptyDSN.Path = "/" + empty
+	conn2, err := pgx.Connect(ctx, emptyDSN.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close(context.Background())
+	if err := conn2.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname = 'public'`).Scan(&tables); err != nil || tables != 0 {
+		t.Errorf("empty database was migrated: %d tables, %v", tables, err)
+	}
 }

@@ -2,7 +2,7 @@
   "mcpServers": {
     "artex": {
       "command": "go",
-      "args": ["run", "./cmd/artex-cc", "serve", "--stdio", "--pg", "${ARTEX_PG}"],
+      "args": ["run", "./cmd/artex-cc", "serve", "--stdio"],
       "env": {}
     }
   }

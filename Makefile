@@ -1,4 +1,4 @@
-.PHONY: all build web site site-dev install dev test lint golangci-lint fmt fmt-check vet ci pre-commit hooks clean coverage help
+.PHONY: all build web site site-dev install dev test lint golangci-lint fmt fmt-check vet ci pre-commit hooks clean coverage docker-requirements notices help
 
 all: build
 
@@ -21,6 +21,8 @@ help:
 	@echo "  pre-commit  Run fmt-check + vet + lint (for git hook)"
 	@echo "  hooks       Install git pre-commit hook"
 	@echo "  coverage    Generate HTML coverage report"
+	@echo "  docker-requirements Regenerate docker/requirements.txt from docker/requirements.in"
+	@echo "  notices     Regenerate THIRD_PARTY_NOTICES from the linked modules and bundled packages"
 	@echo "  clean       Remove build artifacts"
 
 web: web/node_modules
@@ -47,7 +49,7 @@ install:
 	go install ./cmd/artex-cc
 
 dev:
-	@echo "Start the Go server:  go run ./cmd/artex-cc serve --web --db artex.db --listen :9400"
+	@echo "Start the Go server:  go run ./cmd/artex-cc serve --web --pg \$$ARTEX_PG --listen :9400"
 	@echo "Start Vite dev:       cd web && npm run dev"
 
 test:
@@ -82,6 +84,16 @@ coverage:
 	go test -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report written to coverage.html"
+
+docker-requirements:
+	docker run --rm -v "$(CURDIR)/docker:/w" -w /w alpine:3.21 sh -c '\
+		apk add -q python3 && python3 -m venv /v && /v/bin/pip install -q pip-tools && \
+		/v/bin/pip-compile -q --upgrade --generate-hashes --allow-unsafe --strip-extras \
+			--no-emit-index-url -o requirements.txt requirements.in && \
+		chown $(shell id -u):$(shell id -g) requirements.txt'
+
+notices: web/node_modules
+	node scripts/third-party-notices.mjs
 
 clean:
 	rm -rf web/dist site/dist artex-cc

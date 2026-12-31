@@ -203,6 +203,9 @@ func purgeTraffic(ctx context.Context, before time.Time, dryRun bool, dsn, dataD
 		dsn = getenv("ARTEX_PG")
 	}
 	if dsn == "" {
+		dsn = managedPG()
+	}
+	if dsn == "" {
 		return errors.New("--pg or ARTEX_PG is required, to read what findings and facts cite")
 	}
 	eng, err := config.LoadEngagement(dataDir)

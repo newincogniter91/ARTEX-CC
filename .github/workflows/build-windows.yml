@@ -1,4 +1,4 @@
-name: Build Windows SQLite EXE
+name: Build Windows EXE
 
 on:
   push:
@@ -19,27 +19,41 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version-file: go.mod
           cache: true
+
+      - name: Complete module checksums
+        run: go mod tidy
 
       - name: Compile standalone EXE
         env:
           CGO_ENABLED: "0"
         run: go build -trimpath -o dist/artex-cc.exe ./cmd/artex-cc
 
-      - name: Verify package compilation
-        run: go test ./... -run '^$'
-
-      - name: Smoke test SQLite initialization
+      - name: Smoke test with the built-in PostgreSQL
         shell: pwsh
+        env:
+          ARTEX_PG_HOME: ${{ runner.temp }}\artex-pg
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\artex-smoke" | Out-Null
-          .\dist\artex-cc.exe init --db "$env:RUNNER_TEMP\artex-smoke\artex.db" --goal "Workflow SQLite smoke" --data "$env:RUNNER_TEMP\artex-smoke"
-          .\dist\artex-cc.exe health --db "$env:RUNNER_TEMP\artex-smoke\artex.db" --format json
+          $data = "$env:RUNNER_TEMP\artex-smoke"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          .\dist\artex-cc.exe init --goal "Workflow smoke" --data $data
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\dist\artex-cc.exe health --data $data --format json
+          $code = $LASTEXITCODE
+          if ($code) { .\dist\artex-cc.exe db stop; exit $code }
+          # The server must stop by itself once nothing uses it.
+          Start-Sleep -Seconds 90
+          & "$env:ARTEX_PG_HOME\postgresql-16\bin\pg_ctl.exe" status -D "$env:ARTEX_PG_HOME\data"
+          if ($LASTEXITCODE -eq 0) {
+            .\dist\artex-cc.exe db stop
+            throw "PostgreSQL is still running"
+          }
+          exit 0
 
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4
         with:
-          name: artex-cc-windows-x64-sqlite
+          name: artex-cc-windows-x64
           path: dist/artex-cc.exe
           if-no-files-found: error

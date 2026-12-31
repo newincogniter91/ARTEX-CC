@@ -70,8 +70,7 @@ var signalWindows = []string{tools.WindowFiveHour, tools.WindowSevenDay, tools.W
 func parseSignalArgs(args []string, now time.Time, stderr io.Writer) (signalRequest, int, bool) {
 	fs := flag.NewFlagSet("wrapup signal", flag.ContinueOnError)
 	var req signalRequest
-	fs.StringVar(&req.pg, "db", "", "SQLite database file (or ARTEX_DB env)")
-	fs.StringVar(&req.pg, "pg", "", "deprecated SQLite database path alias")
+	fs.StringVar(&req.pg, "pg", "", "PostgreSQL connection string (or ARTEX_PG env)")
 	fs.StringVar(&req.dataDir, "data", ".", "data directory holding the engagement's .artex.json")
 	fs.StringVar(&req.window, "window", "", "window: "+strings.Join(signalWindows, ", ")+" (required)")
 	fs.StringVar(&req.level, "level", "", "level to set: none, soft or hard (default: from the utilization)")
@@ -193,10 +192,13 @@ func wrapupSignal(args []string, getenv func(string) string, stderr io.Writer) i
 	}
 	dsn := req.pg
 	if dsn == "" {
-		dsn = getenv("ARTEX_DB")
+		dsn = getenv("ARTEX_PG")
 	}
 	if dsn == "" {
-		fmt.Fprintln(stderr, "--db or ARTEX_DB is required")
+		dsn = managedPG()
+	}
+	if dsn == "" {
+		fmt.Fprintln(stderr, "--pg or ARTEX_PG is required")
 		return 1
 	}
 	eng, err := config.LoadEngagement(req.dataDir)

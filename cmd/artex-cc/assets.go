@@ -86,6 +86,9 @@ func openSetAside(ctx context.Context, dsn string, getenv func(string) string) (
 		dsn = getenv("ARTEX_PG")
 	}
 	if dsn == "" {
+		dsn = managedPG()
+	}
+	if dsn == "" {
 		return nil, errors.New("--pg or ARTEX_PG is required")
 	}
 	s, err := store.OpenExisting(ctx, dsn)

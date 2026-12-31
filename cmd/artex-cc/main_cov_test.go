@@ -29,7 +29,7 @@ func testPGDSN(t *testing.T) string {
 	dsn := os.Getenv("ARTEX_TEST_PG")
 	if dsn == "" {
 		dsn = "dbname=artex_covtest sslmode=disable"
-		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+		db, err := sql.Open("pgx", dsn)
 		if err != nil {
 			t.Skip("no test PG available")
 		}
@@ -765,7 +765,7 @@ func TestCmdInit_SaveFailureLeavesNoEngagement(t *testing.T) {
 		t.Errorf("stderr = %q, want the save failure", stderr.String())
 	}
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

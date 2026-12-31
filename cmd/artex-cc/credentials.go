@@ -73,6 +73,9 @@ func credentialsRekey(args []string, getenv func(string) string, stdout, stderr 
 		dsn = getenv("ARTEX_PG")
 	}
 	if dsn == "" {
+		dsn = managedPG()
+	}
+	if dsn == "" {
 		fmt.Fprintln(stderr, "--pg or ARTEX_PG is required")
 		return 1
 	}

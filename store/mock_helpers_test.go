@@ -30,6 +30,7 @@ func newRegexpMockStore(t *testing.T) (*Store, sqlmock.Sqlmock) {
 	return &Store{DB: db}, mock
 }
 
+// int64SliceConverter passes []int64 arguments through as pgx does, which
 // the default converter rejects.
 type int64SliceConverter struct{}
 

@@ -70,15 +70,16 @@ func countSetAside(ctx context.Context, q interface {
 	var c SetAsideCounts
 	var engagements int
 	if err := q.QueryRowContext(ctx, `
-		SELECT count(*),
-			COALESCE(SUM(CASE WHEN reason = 'shared' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN reason = 'former' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN reason = 'orphaned' THEN 1 ELSE 0 END), 0),
-			0
+		SELECT count(*), count(*) FILTER (WHERE reason = 'shared'), count(*) FILTER (WHERE reason = 'former'),
+			count(*) FILTER (WHERE reason = 'orphaned'), COALESCE(sum(cardinality(auth)), 0)
 		FROM asset_set_aside`).Scan(&c.Entries, &c.Shared, &c.Former, &c.Orphaned, &c.Logins); err != nil {
 		return c, err
 	}
-	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM asset_set_aside WHERE auth <> '[]'`).Scan(&engagements)
+	err := q.QueryRowContext(ctx, `
+		SELECT count(*), COALESCE(string_agg(id::text, ', ' ORDER BY id) FILTER (WHERE n <= $1), '')
+		FROM (SELECT id, row_number() OVER (ORDER BY id) AS n
+		      FROM (SELECT DISTINCT unnest(task_ids) AS id FROM asset_set_aside WHERE auth <> '{}') e) l`,
+		setAsideEngagementsListed).Scan(&engagements, &c.Engagements)
 	if more := engagements - setAsideEngagementsListed; more > 0 {
 		c.Engagements += fmt.Sprintf(" and %d more", more)
 	}
